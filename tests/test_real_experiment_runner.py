@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -432,6 +433,81 @@ if __name__ == "__main__":
     return experiment
 
 
+def _lifecycle_always_on_experiment(root: Path) -> Path:
+    experiment = root / "lifecycle_always_on_exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "util.py").write_text(
+        """
+from __future__ import annotations
+
+from typing import List
+
+import pandas as pd
+
+
+def build_features(
+    df: pd.DataFrame,
+    label_col: str,
+    date_col: str,
+    id_cols: List[str],
+    lag_days: List[int],
+    rolling_windows: List[int],
+):
+    df = df.copy()
+    age = pd.to_numeric(df["package_age_days"], errors="coerce").fillna(0.0)
+    days_to_end = pd.to_numeric(df["days_to_end"], errors="coerce").fillna(0.0)
+    df["lifecycle_age_x_days_to_end"] = age * days_to_end
+    df["lifecycle_progress_ratio"] = age / (age + days_to_end + 1.0)
+    feature_cols = [c for c in df.columns if c not in {label_col, date_col}]
+    cat_cols: List[str] = []
+    return df, feature_cols, cat_cols
+""",
+        encoding="utf-8",
+    )
+    (src / "train_forecast.py").write_text(
+        """
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+import pandas as pd
+
+from util import build_features
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    args = parser.parse_args()
+    df = pd.DataFrame({
+        "entity_id": ["E001"],
+        "date": pd.to_datetime(["2026-05-04"]),
+        "actual_value": [100],
+        "package_age_days": [5],
+        "days_to_end": [10],
+    })
+    _feat_df, feature_cols, _ = build_features(df, "actual_value", "date", ["entity_id"], [], [])
+    has_lifecycle = "lifecycle_age_x_days_to_end" in feature_cols and "lifecycle_progress_ratio" in feature_cols
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value"])
+        writer.writeheader()
+        writer.writerow({"date": "2026-05-04", "entity_id": "E001", "actual_value": 100, "forecast_value": 95 if has_lifecycle else 50})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+""",
+        encoding="utf-8",
+    )
+    return experiment
+
+
 def _holiday_position_experiment(root: Path, *, with_span_fields: bool = True) -> Path:
     experiment = root / ("holiday_position_exp" if with_span_fields else "holiday_missing_exp")
     src = experiment / "src"
@@ -777,6 +853,55 @@ if __name__ == "__main__":
     return experiment
 
 
+def _conditional_cli_dependency_experiment(root: Path) -> Path:
+    experiment = root / "conditional_cli_dependency_exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "util.py").write_text(
+        """
+def build_features(row: dict, args=None) -> dict:
+    row["base"] = 1
+    if args is not None and getattr(args, "enable_decline_recency_features", False):
+        row["decline_recency_features"] = 1
+    return row
+""",
+        encoding="utf-8",
+    )
+    (src / "train_forecast.py").write_text(
+        """
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+from util import build_features
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--enable_decline_recency_features", action="store_true")
+    args = parser.parse_args()
+    row = {"date": "2026-05-01", "entity_id": "E001", "actual_value": 100}
+    row = build_features(row)
+    row["forecast_value"] = 95 if row.get("decline_recency_features") else 50
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value"])
+        writer.writeheader()
+        writer.writerow({key: row[key] for key in ["date", "entity_id", "actual_value", "forecast_value"]})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+""",
+        encoding="utf-8",
+    )
+    return experiment
+
+
 def _unreachable_dependency_feature_experiment(root: Path) -> Path:
     experiment = root / "unreachable_dependency_forecast_exp"
     src = experiment / "src"
@@ -906,6 +1031,87 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+""",
+        encoding="utf-8",
+    )
+    return experiment
+
+
+def _glm_like_command_contract_experiment(root: Path) -> Path:
+    experiment = root / "glm_like_command_contract_exp"
+    src = experiment / "src"
+    src.mkdir(parents=True)
+    (src / "train_forecast.py").write_text(
+        """
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--experiment", choices=["baseline", "exp_02_tweedie"], default="baseline")
+    parser.add_argument("--enable_group_calibration", action="store_true", default=True)
+    parser.add_argument("--enable_peak_history_mean", action="store_true", default=True)
+    parser.add_argument("--trend_guardrail", choices=["none", "downtrend_clip"], default="none")
+    parser.add_argument("--rolling_windows", type=int, nargs="*", default=[3, 7])
+    args = parser.parse_args()
+    return apply_experiment_preset(args)
+
+
+def apply_experiment_preset(args: argparse.Namespace) -> argparse.Namespace:
+    if args.experiment == "baseline":
+        args.enable_group_calibration = False
+        args.enable_peak_history_mean = False
+        args.trend_guardrail = "none"
+        return args
+    args.enable_group_calibration = True
+    args.enable_peak_history_mean = True
+    args.trend_guardrail = "downtrend_clip"
+    return args
+
+
+def apply_group_calibration(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.enable_group_calibration else value
+
+
+def add_peak_history_mean(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.enable_peak_history_mean else value
+
+
+def apply_recent_trend_guardrail(value: int, args: argparse.Namespace) -> int:
+    return value + 15 if args.trend_guardrail == "downtrend_clip" else value
+
+
+def run_online_pipeline(args: argparse.Namespace) -> None:
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    forecast = apply_group_calibration(50, args)
+    forecast = add_peak_history_mean(forecast, args)
+    forecast = apply_recent_trend_guardrail(forecast, args)
+    segment = (
+        f"group={args.enable_group_calibration};"
+        f"peak={args.enable_peak_history_mean};"
+        f"trend={args.trend_guardrail};"
+        f"windows={','.join(str(item) for item in args.rolling_windows)}"
+    )
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value", "segment"])
+        writer.writeheader()
+        writer.writerow({
+            "date": "2026-05-01",
+            "entity_id": "E001",
+            "actual_value": 100,
+            "forecast_value": forecast,
+            "segment": segment,
+        })
+
+
+if __name__ == "__main__":
+    run_online_pipeline(parse_args())
 """,
         encoding="utf-8",
     )
@@ -1247,6 +1453,71 @@ def _dependency_feature_execution_plan() -> dict:
     return plan
 
 
+def _conditional_cli_dependency_plan(trial_dir: Path) -> dict:
+    return {
+        **_plan(trial_dir),
+        "editable_files": [
+            (trial_dir / "code" / "train.py").as_posix(),
+            (trial_dir / "code" / "util.py").as_posix(),
+        ],
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "decline_recency_features",
+                "feature_type": "numeric",
+                "cli_args": ["--enable_decline_recency_features"],
+                "audit_tokens": ["decline_recency_features"],
+                "code_locations": ["src/train_forecast.py", "src/util.py"],
+            }
+        ],
+        "source_entrypoint": "src/train_forecast.py",
+        "generated_train_path": (trial_dir / "code" / "train.py").as_posix(),
+    }
+
+
+def _conditional_cli_dependency_execution_plan() -> dict:
+    plan = _feature_builder_execution_plan()
+    plan["python_dependencies"] = ["src/util.py"]
+    plan["train_command"] = [
+        "{python}",
+        "{train_py}",
+        "--output_dir",
+        "{real_output_dir}",
+        "--enable_decline_recency_features",
+    ]
+    return plan
+
+
+def _declared_lifecycle_death_plan(trial_dir: Path) -> dict:
+    return {
+        **_plan(trial_dir),
+        "editable_files": [
+            (trial_dir / "code" / "train.py").as_posix(),
+            (trial_dir / "code" / "util.py").as_posix(),
+        ],
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "enhanced_package_lifecycle_death_features",
+                "feature_type": "rolling_stat",
+                "cli_args": [],
+                "field_sources": ["combo_for_psnnum", "ds", "true_pos_cnt"],
+                "construction": (
+                    "In build_features, compute:\n"
+                    "- days_since_last_sale: number of days since the last nonzero target.\n"
+                    "- days_since_first_appearance: number of days since the first appearance.\n"
+                    "- is_dead: binary flag indicating days_since_last_sale > 14.\n"
+                    "Integrate them into the feature_cols list returned by the feature generation pipeline."
+                ),
+                "audit_tokens": ["lifecycle_interaction", "package_age_days", "days_to_end"],
+                "code_locations": ["src/train_forecast.py", "src/util.py"],
+            }
+        ],
+        "source_entrypoint": "src/train_forecast.py",
+        "generated_train_path": (trial_dir / "code" / "train.py").as_posix(),
+    }
+
+
 def _choice_arg_execution_plan() -> dict:
     plan = _execution_plan()
     plan["source_entrypoint"] = "src/train_forecast.py"
@@ -1310,6 +1581,56 @@ if __name__ == "__main__":
 """
 
 
+def _valid_main_function() -> str:
+    return """
+def main() -> int:
+    import argparse
+    import csv
+    from pathlib import Path
+    from features import recent_trend_ratio
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--enable-recent-trend-ratio", action="store_true")
+    args = parser.parse_args()
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    recent_trend_ratio_value = recent_trend_ratio(args.enable_recent_trend_ratio)
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value", "segment"])
+        writer.writeheader()
+        writer.writerow({
+            "date": "2026-05-01",
+            "entity_id": "E001",
+            "actual_value": 100,
+            "forecast_value": 95 if recent_trend_ratio_value > 0.9 else 50,
+            "segment": "high_target",
+        })
+    return 0
+"""
+
+
+def _valid_main_edit_package(notes: list[str] | None = None, path: str = "train.py") -> str:
+    return _edit_package(
+        [
+            {
+                "path": path,
+                "type": "replace_function",
+                "function": "main",
+                "content": _valid_main_function(),
+            }
+        ],
+        notes,
+    )
+
+
+def _function_source_from_module(source: str, function_name: str) -> str:
+    tree = ast.parse(source)
+    target = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == function_name)
+    lines = source.splitlines()
+    return "\n".join(lines[target.lineno - 1 : target.end_lineno]) + "\n"
+
+
 def test_real_runner_copies_only_llm_declared_python_dependencies(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -1363,7 +1684,7 @@ def test_agent2_classifies_proxy_failure_as_llm_network_error() -> None:
 def test_real_runner_standardizes_generic_output_contract(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package()])
 
     status = run_real_experiment(
         experiment,
@@ -1386,33 +1707,29 @@ def test_real_runner_standardizes_generic_output_contract(tmp_path: Path) -> Non
     standardized = (trial_dir / "standardized" / "prediction.csv").read_text(encoding="utf-8")
     assert "prediction" in standardized
     record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
-    assert record["source"] == "llm_multi_file"
+    assert record["source"] == "llm_edits"
     assert record["fallback_used"] is False
-    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits"]
+    assert [call["step"] for call in client.calls] == ["SelectEditTask", "GenerateCodeEdits"]
     raw_dir = trial_dir / "audit" / "agent2_llm_raw"
     raw_files = sorted(raw_dir.glob("*.yaml"))
     assert [path.name for path in raw_files] == [
-        "01_LocateCodeChangePlan_attempt1.yaml",
+        "01_SelectEditTask_attempt1.yaml",
         "02_GenerateCodeEdits_attempt1.yaml",
     ]
     raw_generate = yaml.safe_load(raw_files[1].read_text(encoding="utf-8"))
     assert raw_generate["step"] == "GenerateCodeEdits"
-    assert "files:" in raw_generate["content"]
+    assert "edits:" in raw_generate["content"]
     assert record["attempts"][1]["raw_output_path"].endswith("02_GenerateCodeEdits_attempt1.yaml")
     codegen_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "GenerateCodeEdits")
     assert "forecast-trial-codegen" in codegen_prompt
     assert "replace_function" in codegen_prompt
     prompt_payload = yaml.safe_load(codegen_prompt)
-    assert prompt_payload["accepted_edit_types"][:4] == [
-        "add_feature_column_in_function",
-        "insert_before_return",
-        "insert_after_line",
-        "replace_lines",
-    ]
-    context_files = {item["path"]: item for item in prompt_payload["context_pack"]["files"]}
-    assert "def main() -> int" in context_files["train.py"]["source"]
-    assert "def recent_trend_ratio(enabled: bool) -> float" in context_files["features.py"]["source"]
-    assert context_files["train.py"]["source_chars"] == len(context_files["train.py"]["source"])
+    assert prompt_payload["prompt_budget"]["prompt_token_estimate"] <= real_runner.AGENT2_PROMPT_TOKEN_LIMIT
+    assert prompt_payload["accepted_edit_types"] == real_runner.AGENT2_FIRST_PASS_EDIT_TYPES
+    assert "context_pack" not in prompt_payload
+    slices = {item["path"]: item for item in prompt_payload["source_slices"]["slices"]}
+    assert "def main() -> int" in slices["train.py"]["source"]
+    assert all("source" not in item for item in prompt_payload["code_index"]["files"])
 
 
 def test_agent2_codegen_prompt_prefers_trial_changes_over_candidates(tmp_path: Path) -> None:
@@ -1448,7 +1765,7 @@ def test_agent2_codegen_prompt_prefers_trial_changes_over_candidates(tmp_path: P
             ],
         },
     ]
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package()])
 
     generate_trial_train_wrapper(
         plan,
@@ -1484,7 +1801,7 @@ def test_agent2_codegen_prompt_includes_complete_selected_action_set(tmp_path: P
             "code_locations": ["src/train_forecast.py", "src/features.py"],
         },
     ]
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package()])
 
     generate_trial_train_wrapper(
         plan,
@@ -1500,17 +1817,16 @@ def test_agent2_codegen_prompt_includes_complete_selected_action_set(tmp_path: P
         "recent_trend_ratio",
         "recent_trend_bucket",
     ]
-    assert "完整实现 selected_feature_actions 中的所有动作" in prompt_payload["task"]
+    assert "provided source_slices" in prompt_payload["task"]
 
 
-def test_real_runner_fails_fast_when_agent2_full_source_context_is_too_large(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(real_runner, "AGENT2_CONTEXT_CHAR_LIMIT", 10)
-    monkeypatch.setattr(real_runner, "AGENT2_COMPACT_CONTEXT_CHAR_LIMIT", 10)
+def test_real_runner_keeps_agent2_prompt_under_token_budget(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(real_runner, "AGENT2_PROMPT_TOKEN_LIMIT", 500)
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
-    client = FakeAgent2Client(["unused"])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package()])
 
-    status = run_real_experiment(
+    run_real_experiment(
         experiment,
         trial_dir,
         _plan(trial_dir),
@@ -1518,18 +1834,15 @@ def test_real_runner_fails_fast_when_agent2_full_source_context_is_too_large(tmp
         execution_plan=_execution_plan(),
     )
 
-    assert status["train_success"] is False
-    assert status["train_returncode"] == "agent2_code_generation_failed"
-    assert "context_too_large" in status["agent2_code_generation_failure_reason"]
-    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
-    assert "context_too_large" in record["failure_categories"]
-    assert client.calls == []
+    for call in client.calls:
+        prompt_payload = yaml.safe_load(call["user_prompt"])
+        assert prompt_payload["prompt_budget"]["prompt_token_estimate"] <= 500
 
 
 def test_real_runner_auto_discovers_unique_real_output_when_contract_path_is_stale(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package()])
     execution_plan = _execution_plan()
     execution_plan["output_contract"] = {
         **execution_plan["output_contract"],
@@ -1583,7 +1896,25 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 """
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"train.py": ambiguous_train})])
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: main\n",
+            _edit_package(
+                [
+                    {
+                        "path": "train.py",
+                        "type": "replace_function",
+                        "function": "main",
+                        "content": _function_source_from_module(ambiguous_train, "main").replace(
+                            "    parser = argparse.ArgumentParser()\n",
+                            "    from features import recent_trend_ratio\n"
+                            "    parser = argparse.ArgumentParser()\n",
+                        ),
+                    }
+                ]
+            ),
+        ]
+    )
     execution_plan = _execution_plan()
     execution_plan["output_contract"] = {
         **execution_plan["output_contract"],
@@ -1611,7 +1942,7 @@ def test_real_runner_normalizes_agent2_paths_inside_trial_code(tmp_path: Path) -
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     absolute_trial_path = (trial_dir / "code" / "train.py").as_posix()
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({absolute_trial_path: _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package(path=absolute_trial_path)])
 
     status = run_real_experiment(
         experiment,
@@ -1630,7 +1961,7 @@ def test_real_runner_normalizes_agent2_paths_inside_trial_code(tmp_path: Path) -
 def test_real_runner_rejects_agent2_paths_outside_trial_code_with_category(tmp_path: Path) -> None:
     experiment = _generic_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
-    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _file_package({"/tmp/train.py": _valid_train_py()})])
+    client = FakeAgent2Client(["change_plan:\n- path: train.py\n  function: main\n", _valid_main_edit_package(path="/tmp/train.py")])
 
     status = run_real_experiment(
         experiment,
@@ -1667,7 +1998,23 @@ def test_real_runner_repairs_signature_incompatible_agent2_edit(tmp_path: Path) 
         [
             "change_plan:\n- path: features.py\n  function: recent_trend_ratio\n",
             bad_edit,
-            _file_package({"train.py": _valid_train_py()}, ["repair uses existing compatible features.py API"]),
+            _edit_package(
+                [
+                    {
+                        "path": "features.py",
+                        "type": "replace_function",
+                        "function": "recent_trend_ratio",
+                        "content": "def recent_trend_ratio(enabled: bool) -> float:\n    return 0.95 if enabled else 0.5\n",
+                    },
+                    {
+                        "path": "train.py",
+                        "type": "replace_function",
+                        "function": "main",
+                        "content": _valid_main_function(),
+                    },
+                ],
+                ["repair uses existing compatible features.py API"],
+            ),
         ]
     )
 
@@ -1681,7 +2028,7 @@ def test_real_runner_repairs_signature_incompatible_agent2_edit(tmp_path: Path) 
 
     assert status["train_success"] is True
     assert status["feature_application_success"] is True
-    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits", "RepairCodeEdits"]
+    assert [call["step"] for call in client.calls] == ["SelectEditTask", "GenerateCodeEdits", "RepairCodeEdits"]
     repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
     assert "signature incompatible: missing accepted keyword: enabled" in repair_prompt
     assert "def recent_trend_ratio(enabled: bool) -> float" in repair_prompt
@@ -1783,7 +2130,7 @@ def build_features(
 
     assert status["train_success"] is True
     assert status["agent2_code_generation_success"] is True
-    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits", "RepairCodeEdits"]
+    assert [call["step"] for call in client.calls] == ["SelectEditTask", "GenerateCodeEdits", "RepairCodeEdits"]
     repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
     assert "missing required parameter date_col" in repair_prompt
     assert "runtime_contract_error" in repair_prompt
@@ -1854,7 +2201,7 @@ def build_features(
     assert not (trial_dir / "code" / "_agent2_staging").exists()
 
 
-def test_real_runner_repairs_backtest_failure_with_full_file_package(tmp_path: Path) -> None:
+def test_real_runner_repairs_backtest_failure_with_narrow_edit_package(tmp_path: Path) -> None:
     experiment = _rolling_sum_dependency_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     runtime_bad_build_features = """
@@ -1896,7 +2243,17 @@ def build_features(
                     }
                 ]
             ),
-            _file_package({"util.py": repaired_util}, ["repair restores runtime-safe build_features"]),
+            _edit_package(
+                [
+                    {
+                        "path": "util.py",
+                        "type": "replace_function",
+                        "function": "build_features",
+                        "content": _function_source_from_module(repaired_util, "build_features"),
+                    }
+                ],
+                ["repair restores runtime-safe build_features"],
+            ),
         ]
     )
 
@@ -1913,13 +2270,13 @@ def build_features(
     assert status["agent2_backtest_success"] is True
     assert status["agent2_backtest_repair_used"] is True
     assert len(status["agent2_backtest_attempts"]) == 2
-    assert [call["step"] for call in client.calls] == ["LocateCodeChangePlan", "GenerateCodeEdits", "RepairBacktestFailure"]
+    assert [call["step"] for call in client.calls] == ["SelectEditTask", "GenerateCodeEdits", "RepairBacktestFailure"]
     repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairBacktestFailure")
     assert "cannot access free variable 'new_cols'" in repair_prompt or "new_cols" in repair_prompt
     assert "last_agent2_code_package" in repair_prompt
     record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
     assert record["source"] == "llm_backtest_repair"
-    assert record["accepted_schema"] == "files"
+    assert record["accepted_schema"] == "edits"
     assert record["agent2_backtest_repair"] is True
 
 
@@ -2256,7 +2613,21 @@ def test_real_runner_repairs_unsupported_train_command_flag_before_training(tmp_
         '    parser.add_argument("--add_store_dish_rolling", action="store_true")\n'
         '    parser.add_argument("--rolling_windows", "--rolling-windows", type=int, nargs="*", default=[3, 7])\n',
     )
-    client = FakeAgent2Client([_file_package({"train.py": repaired_train_py}, ["accept trial command compatibility flag"])])
+    client = FakeAgent2Client(
+        [
+            _edit_package(
+                [
+                        {
+                            "path": "train.py",
+                            "type": "replace_function",
+                            "function": "main",
+                            "content": _function_source_from_module(repaired_train_py, "main"),
+                        }
+                ],
+                ["accept trial command compatibility flag"],
+            )
+        ]
+    )
 
     status = run_real_experiment(
         experiment,
@@ -2328,6 +2699,86 @@ def test_real_runner_repairs_missing_value_train_command_with_command_only_packa
     assert status["train_command"][trend_index : trend_index + 2] == ["--trend_guardrail", "downtrend_clip"]
     assert status["agent2_repaired_train_command"][-2:] == ["--trend_guardrail", "downtrend_clip"]
     assert "missing value for --trend_guardrail" in status["agent2_train_command_contract_error_before_repair"]
+
+
+def test_real_runner_deterministically_repairs_glm_like_missing_guardrail_value(tmp_path: Path) -> None:
+    experiment = _glm_like_command_contract_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = {
+        **_plan(trial_dir),
+        "editable_files": [(trial_dir / "code" / "train.py").as_posix()],
+        "changes": [
+            {
+                "action": "add_feature",
+                "feature_name": "calibration_guardrail_peak_history_wider_rolling_coordinated",
+                "feature_type": "rolling_stat",
+                "cli_args": [
+                    "--enable_group_calibration",
+                    "--enable_peak_history_mean",
+                    "--trend_guardrail",
+                ],
+                "field_sources": ["entity_id", "actual_value", "date"],
+                "construction": (
+                    "Coordinate group calibration, trend_guardrail, peak history mean, "
+                    "and wider rolling windows in one trial."
+                ),
+                "code_locations": ["src/train_forecast.py"],
+            }
+        ],
+        "source_entrypoint": "src/train_forecast.py",
+        "generated_train_path": (trial_dir / "code" / "train.py").as_posix(),
+    }
+    execution_plan = {
+        **_execution_plan(),
+        "source_entrypoint": "src/train_forecast.py",
+        "python_dependencies": [],
+        "train_command": [
+            "{python}",
+            "{train_py}",
+            "--output_dir",
+            "{real_output_dir}",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+            "--enable_group_calibration",
+            "--enable_peak_history_mean",
+            "--trend_guardrail",
+        ],
+    }
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        plan,
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["feature_application_success"] is True
+    assert status["agent2_train_command_repair_success"] is True
+    assert status["agent2_command_contract_status"] == "repaired"
+    trend_index = status["train_command"].index("--trend_guardrail")
+    assert status["train_command"][trend_index : trend_index + 2] == ["--trend_guardrail", "downtrend_clip"]
+    assert status["agent2_repaired_train_command"][trend_index : trend_index + 2] == [
+        "--trend_guardrail",
+        "downtrend_clip",
+    ]
+    assert "missing value for --trend_guardrail" in status["agent2_train_command_contract_error_before_repair"]
+
+    output_text = Path(status["raw_prediction_output_path"]).read_text(encoding="utf-8")
+    assert "group=True;peak=True;trend=downtrend_clip;windows=7,14,30" in output_text
+    assert ",95," in output_text
+    audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
+    assert audit["success"] is True
+    assert audit["features"][0]["cli_args"] == [
+        "--enable_group_calibration",
+        "--enable_peak_history_mean",
+        "--trend_guardrail",
+        "downtrend_clip",
+    ]
 
 
 def test_real_runner_repairs_explanatory_plan_cli_args_before_training(tmp_path: Path) -> None:
@@ -2469,6 +2920,315 @@ def build_features(row: dict) -> dict:
     assert any(item["kind"] == "feature_column_constructed" for item in feature["evidence"])
 
 
+def test_feature_audit_rejects_dependency_cli_consumption_without_args_pass_through(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+from util import build_features
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--enable_decline_recency_features", action="store_true")
+    args = parser.parse_args()
+    row = build_features({"actual_value": 1})
+    return row
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(row, args=None):
+    if args is not None and getattr(args, "enable_decline_recency_features", False):
+        row["decline_recency_features"] = 1
+    return row
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py", "util.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(_conditional_cli_dependency_plan(tmp_path / "trial_001"), code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["failure_category"] == "conditional_cli_not_wired"
+    assert "not passed through train.py call sites" in feature["failure_reason"]
+    assert feature["conditional_cli_wiring"]["missing_args_call_sites"]
+
+
+def test_feature_audit_accepts_dependency_cli_consumption_with_args_pass_through(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+from util import build_features
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--enable_decline_recency_features", action="store_true")
+    args = parser.parse_args()
+    row = build_features({"actual_value": 1}, args=args)
+    return row
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(row, args=None):
+    if args is not None and getattr(args, "enable_decline_recency_features", False):
+        row["decline_recency_features"] = 1
+    return row
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py", "util.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(_conditional_cli_dependency_plan(tmp_path / "trial_001"), code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert audit["success"] is True
+    assert feature["conditional_cli_wiring"]["success"] is True
+
+
+def test_feature_audit_rejects_guardrail_evidence_when_guardrail_is_not_activated(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+
+def apply_recent_trend_guardrail(pred, args):
+    return pred
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--trend_guardrail", choices=["none", "downtrend_clip"], default="none")
+    args = parser.parse_args()
+    return apply_recent_trend_guardrail([1], args)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _zero_demand_guardrail_plan(tmp_path / "trial_001")
+    plan["changes"][0]["cli_args"] = []
+
+    audit = _audit_feature_application(plan, code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["failure_category"] == "guardrail_not_activated"
+    assert feature["guardrail_activation"]["source"] == "argparse_default"
+    assert feature["guardrail_activation"]["value"] == "none"
+
+
+def test_feature_audit_accepts_guardrail_evidence_when_command_activates_guardrail(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+
+def apply_recent_trend_guardrail(pred, args):
+    return pred
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--trend_guardrail", choices=["none", "downtrend_clip"], default="none")
+    args = parser.parse_args()
+    return apply_recent_trend_guardrail([1], args)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _zero_demand_guardrail_plan(tmp_path / "trial_001")
+    plan["changes"][0]["cli_args"] = []
+
+    audit = _audit_feature_application(
+        plan,
+        code_dir,
+        wrapper,
+        train_command=[sys.executable, wrapper.as_posix(), "--trend_guardrail", "downtrend_clip"],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is True
+    assert feature["guardrail_activation"]["source"] == "train_command"
+    assert feature["guardrail_activation"]["value"] == "downtrend_clip"
+
+
+def test_feature_audit_rejects_old_token_evidence_when_declared_columns_are_missing(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+from util import build_features
+
+
+def main():
+    df = {"days_to_end": 3}
+    return build_features(df)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(df):
+    df["days_to_end"] = 3
+    feature_cols = [c for c in df.columns if c != "true_pos_cnt"]
+    return df, feature_cols
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(_declared_lifecycle_death_plan(tmp_path / "trial_001"), code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["failure_category"] == "declared_feature_columns_missing"
+    declared = feature["declared_feature_column_application"]
+    assert {item["column"] for item in declared["columns"]} == {
+        "days_since_last_sale",
+        "days_since_first_appearance",
+        "is_dead",
+    }
+    assert all(item["constructed"] is False for item in declared["columns"])
+
+
+def test_feature_audit_accepts_declared_columns_when_constructed_and_in_feature_cols(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+from util import build_features
+
+
+def main():
+    df = {"true_pos_cnt": 0, "ds": "2026-05-01", "combo_for_psnnum": "A"}
+    return build_features(df)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(df):
+    df["days_since_last_sale"] = 90
+    df["days_since_first_appearance"] = 30
+    df["is_dead"] = int(df["days_since_last_sale"] > 14)
+    feature_cols = [c for c in df.columns if c not in {"true_pos_cnt", "ds"}]
+    return df, feature_cols
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py", "util.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(_declared_lifecycle_death_plan(tmp_path / "trial_001"), code_dir, wrapper)
+
+    feature = audit["features"][0]
+    assert audit["success"] is True
+    declared = feature["declared_feature_column_application"]
+    assert declared["success"] is True
+    assert all(item["constructed"] and item["reachable"] for item in declared["columns"])
+    assert all(item["feature_cols"]["active"] for item in declared["columns"])
+
+
+def test_feature_audit_rejects_declared_columns_when_helper_is_disabled_by_preset(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment", default="baseline")
+    parser.add_argument("--enable_lifecycle_features", action="store_true", default=True)
+    return apply_experiment_preset(parser.parse_args())
+
+
+def apply_experiment_preset(args):
+    if args.experiment == "baseline":
+        args.enable_lifecycle_features = False
+        return args
+    args.enable_lifecycle_features = True
+    return args
+
+
+def add_enhanced_lifecycle_features(df, args):
+    df["days_since_last_sale"] = 90
+    df["days_since_first_appearance"] = 30
+    df["is_dead"] = int(df["days_since_last_sale"] > 14)
+    return df
+
+
+def build_features(df):
+    feature_cols = [c for c in df.columns if c not in {"true_pos_cnt", "ds"}]
+    return df, feature_cols
+
+
+def main():
+    args = parse_args()
+    df = {}
+    if args.enable_lifecycle_features:
+        df = add_enhanced_lifecycle_features(df, args)
+    return build_features(df)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+
+    audit = _audit_feature_application(
+        _declared_lifecycle_death_plan(tmp_path / "trial_001"),
+        code_dir,
+        wrapper,
+        train_command=[sys.executable, wrapper.as_posix(), "--experiment", "baseline"],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["failure_category"] == "inactive_feature_gate"
+    declared = feature["declared_feature_column_application"]
+    assert all(item["constructed"] for item in declared["columns"])
+    assert all(item["activation"]["active"] is False for item in declared["columns"])
+
+
 def test_real_runner_deterministically_adds_reachable_rolling_sum_feature(tmp_path: Path) -> None:
     experiment = _rolling_sum_dependency_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -2518,7 +3278,8 @@ def test_real_runner_rejects_deterministic_dependency_patch_when_plan_cli_is_unw
     assert status["agent2_modified_files"] == []
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
     assert audit["success"] is False
-    assert audit["features"][0]["unparsed_cli_args"] == ["--rolling_windows_add_max"]
+    assert audit["features"][0]["unparsed_cli_args"] == []
+    assert audit["features"][0]["ignored_intent_cli_args"] == ["--rolling_windows_add_max"]
     util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
     assert 'functions=("mean", "std", "min", "max", "median", "sum")' not in util_text
 
@@ -2570,6 +3331,40 @@ def test_real_runner_does_not_apply_lifecycle_business_template_without_llm(tmp_
     util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
     assert "lifecycle_age_x_days_to_end" not in util_text
     assert "def build_features(" in util_text
+
+
+def test_real_runner_removes_unsupported_cli_when_feature_is_already_always_on(tmp_path: Path) -> None:
+    experiment = _lifecycle_always_on_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    plan = _lifecycle_interaction_plan(trial_dir)
+    plan["changes"][0]["cli_args"] = ["--enable_lifecycle_features"]
+    execution_plan = _lifecycle_interaction_execution_plan()
+    execution_plan["train_command"] = [
+        "{python}",
+        "{train_py}",
+        "--output_dir",
+        "{real_output_dir}",
+        "--enable_lifecycle_features",
+    ]
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        plan,
+        llm_client=UnavailableAgent2Client(),
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is True
+    assert status["eval_success"] is True
+    assert status["agent2_feature_resolution"] == "existing_always_on_feature"
+    assert status["agent2_command_contract_status"] == "repaired"
+    assert "--enable_lifecycle_features" not in status["train_command"]
+    assert status["agent2_modified_files"] == []
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert record["accepted_schema"] == "existing_code_feature"
+    assert record["train_command_repair_schema"] == "train_command"
+    assert record["train_command_repair_success"] is True
 
 
 def test_real_runner_does_not_apply_holiday_business_template_without_llm(tmp_path: Path) -> None:
@@ -2824,7 +3619,8 @@ def test_real_runner_rejects_full_file_replacement_that_drops_key_function(tmp_p
 
     assert status["train_success"] is False
     record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
-    assert any("full-file replacement would remove key function" in item["reason"] for item in record["normalized_rejections"])
+    assert any("full-file replacement is not allowed" in item["reason"] for item in record["normalized_rejections"])
+    assert "full_file_replacement_disallowed" in record["failure_categories"]
     assert record["failed_stage_package_summary"]
 
 
@@ -3112,7 +3908,16 @@ def test_real_runner_rejects_train_eval_end_default_change(tmp_path: Path) -> No
     client = FakeAgent2Client(
         [
             "change_plan:\n- path: train.py\n  function: parse_args\n",
-            _file_package({"train.py": replacement}),
+            _edit_package(
+                [
+                    {
+                        "path": "train.py",
+                        "type": "replace_function",
+                        "function": "parse_args",
+                        "content": _function_source_from_module(replacement, "parse_args"),
+                    }
+                ]
+            ),
         ]
     )
     execution_plan = {
@@ -3182,6 +3987,144 @@ def build_features(row: dict) -> dict:
     assert "95" in output
 
 
+def test_feature_audit_scopes_declared_cli_to_effective_train_command(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+from util import build_features
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir")
+    parser.add_argument("--rolling_windows", nargs="+", type=int, default=[7, 14, 30])
+    args = parser.parse_args()
+    return build_features(args)
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "util.py").write_text(
+        """
+def build_features(args):
+    features = {}
+    features["lifecycle_age_x_days_to_end"] = 1.0
+    features["rolling_stat_lifecycle_interaction"] = len(args.rolling_windows)
+    return features
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["util.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _lifecycle_interaction_plan(tmp_path / "trial_001")
+    plan["changes"][0]["feature_name"] = "lifecycle_and_trend_guardrail_bundle"
+    plan["changes"][0]["feature_type"] = "lifecycle_interaction"
+    plan["changes"][0]["audit_tokens"] = ["lifecycle", "rolling_stat_lifecycle_interaction"]
+    plan["changes"][0]["cli_args"] = [
+        "--rolling_windows",
+        "7",
+        "14",
+        "30",
+        "--lag_windows",
+        "1",
+        "3",
+        "7",
+        "--enable_recent_trend_guardrail",
+        "--enable_package_lifecycle_features",
+    ]
+
+    audit = _audit_feature_application(
+        plan,
+        code_dir,
+        wrapper,
+        train_command=[
+            sys.executable,
+            wrapper.as_posix(),
+            "--output_dir",
+            "out",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+        ],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is True
+    assert feature["effective_cli_args"] == ["--rolling_windows", "7", "14", "30"]
+    assert feature["ignored_intent_cli_args"] == [
+        "--lag_windows",
+        "--enable_recent_trend_guardrail",
+        "--enable_package_lifecycle_features",
+    ]
+    assert feature["unparsed_cli_args"] == []
+    assert any(item["kind"] != "cli_arg_consumed" for item in feature["evidence"])
+
+
+def test_feature_audit_requires_non_cli_evidence_for_ignored_declared_cli(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    wrapper = code_dir / "train.py"
+    wrapper.write_text(
+        """
+import argparse
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir")
+    parser.add_argument("--rolling_windows", nargs="+", type=int, default=[7, 14, 30])
+    args = parser.parse_args()
+    return args.rolling_windows
+""",
+        encoding="utf-8",
+    )
+    (code_dir / "agent2_code_modification.yaml").write_text(
+        yaml.safe_dump({"modified_files": ["train.py"], "code_generation_success": True}),
+        encoding="utf-8",
+    )
+    plan = _lifecycle_interaction_plan(tmp_path / "trial_001")
+    plan["changes"][0]["feature_name"] = "lifecycle_and_trend_guardrail_bundle"
+    plan["changes"][0]["feature_type"] = "lifecycle_interaction"
+    plan["changes"][0]["cli_args"] = [
+        "--rolling_windows",
+        "7",
+        "14",
+        "30",
+        "--lag_windows",
+        "1",
+        "3",
+        "7",
+        "--enable_recent_trend_guardrail",
+    ]
+
+    audit = _audit_feature_application(
+        plan,
+        code_dir,
+        wrapper,
+        train_command=[
+            sys.executable,
+            wrapper.as_posix(),
+            "--output_dir",
+            "out",
+            "--rolling_windows",
+            "7",
+            "14",
+            "30",
+        ],
+    )
+
+    feature = audit["features"][0]
+    assert audit["success"] is False
+    assert feature["unparsed_cli_args"] == []
+    assert feature["ignored_intent_cli_args"] == ["--lag_windows", "--enable_recent_trend_guardrail"]
+    assert "no non-CLI executable feature evidence" in feature["failure_reason"]
+
+
 def test_real_runner_records_audit_failure_without_blocking_successful_backtest(tmp_path: Path) -> None:
     experiment = _feature_builder_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
@@ -3229,6 +4172,140 @@ def build_features(row: dict) -> dict:
     assert audit["features"][0]["evidence"] == []
     train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
     assert "backtest_attempt" not in train_log
+
+
+def test_real_runner_blocks_trial05_style_dependency_cli_noop_before_training(tmp_path: Path) -> None:
+    experiment = _conditional_cli_dependency_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    edit = _edit_package(
+        [
+            {
+                "path": "util.py",
+                "type": "append_module_code",
+                "content": "AGENT2_SMOKE = True\n",
+            }
+        ],
+        ["left dependency feature gated by CLI without train.py args pass-through"],
+    )
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: util.py\n  function: build_features\n",
+            edit,
+            edit,
+            edit,
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _conditional_cli_dependency_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_conditional_cli_dependency_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["feature_application_success"] is False
+    assert "conditional_cli_not_wired" in status["agent2_failure_categories"]
+    audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
+    assert audit["success"] is False
+    assert audit["features"][0]["failure_category"] == "conditional_cli_not_wired"
+    train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
+    assert "backtest_attempt" not in train_log
+    repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
+    assert "Pass args=args" in repair_prompt or "pass args=args" in repair_prompt
+
+
+def test_real_runner_blocks_trial06_style_inactive_lifecycle_helper_before_training(tmp_path: Path) -> None:
+    experiment = _lifecycle_interaction_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    replacement_main = """
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output_dir", "--output-dir", dest="output_dir", required=True)
+    parser.add_argument("--enable_package_activity_features", action="store_true", default=False)
+    args = parser.parse_args()
+    df = pd.DataFrame({
+        "entity_id": ["E001"],
+        "date": pd.to_datetime(["2026-05-04"]),
+        "actual_value": [100],
+        "package_age_days": [5],
+        "days_to_end": [10],
+        "combo_for_psnnum": ["A"],
+    })
+    if args.enable_package_activity_features:
+        df = add_enhanced_lifecycle_features(df, args)
+    feat_df, feature_cols, _ = build_features(df, "actual_value", "date", ["entity_id"], [], [])
+    has_lifecycle = "days_since_last_sale" in feature_cols and "days_since_first_appearance" in feature_cols and "is_dead" in feature_cols
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "generic_output.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["date", "entity_id", "actual_value", "forecast_value"])
+        writer.writeheader()
+        writer.writerow({"date": "2026-05-04", "entity_id": "E001", "actual_value": 100, "forecast_value": 95 if has_lifecycle else 50})
+    return 0
+"""
+    helper_code = """
+def add_enhanced_lifecycle_features(df: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
+    df = df.copy()
+    df["days_since_last_sale"] = 90
+    df["days_since_first_appearance"] = 30
+    df["is_dead"] = (df["days_since_last_sale"] > 14).astype(int)
+    return df
+"""
+    edit = _edit_package(
+        [
+            {
+                "path": "train.py",
+                "type": "replace_function",
+                "function": "main",
+                "content": replacement_main,
+            },
+            {
+                "path": "train.py",
+                "type": "append_module_code",
+                "content": helper_code,
+            },
+        ],
+        ["lifecycle helper added but left behind a disabled feature gate"],
+    )
+    client = FakeAgent2Client(
+        [
+            "change_plan:\n- path: train.py\n  function: main\n",
+            edit,
+            edit,
+            edit,
+        ]
+    )
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _declared_lifecycle_death_plan(trial_dir),
+        llm_client=client,
+        execution_plan=_lifecycle_interaction_execution_plan(),
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["feature_application_success"] is False
+    assert "inactive_feature_gate" in status["agent2_failure_categories"]
+    train_log = (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
+    assert "backtest_attempt" not in train_log
+    record = yaml.safe_load((trial_dir / "code" / "agent2_code_modification.yaml").read_text(encoding="utf-8"))
+    assert "inactive_feature_gate" in record["failure_categories"]
+    assert any(item["category"] == "inactive_feature_gate" for item in record["normalized_rejections"])
+    assert any(
+        item.get("category") == "inactive_feature_gate"
+        for entry in record["repair_guidance_history"]
+        for item in entry.get("normalized_rejections", [])
+    )
+    assert any("inactive" in item.lower() or "activate" in item.lower() for item in record["required_corrections"])
+    repair_prompt = next(call["user_prompt"] for call in client.calls if call["step"] == "RepairCodeEdits")
+    assert "inactive" in repair_prompt.lower() or "activate" in repair_prompt.lower()
 
 
 def test_real_runner_classifies_invalid_agent2_edit_type(tmp_path: Path) -> None:
@@ -3340,10 +4417,18 @@ def test_real_runner_rejects_invalid_argparse_choice_before_training(tmp_path: P
     client = FakeAgent2Client(
         [
             "change_plan:\n- path: train.py\n  function: main\n",
-            _file_package(
-                {
-                    "train.py": (experiment / "src" / "train_forecast.py").read_text(encoding="utf-8"),
-                },
+            _edit_package(
+                [
+                    {
+                        "path": "train.py",
+                        "type": "replace_function",
+                        "function": "main",
+                        "content": _function_source_from_module(
+                            (experiment / "src" / "train_forecast.py").read_text(encoding="utf-8"),
+                            "main",
+                        ),
+                    }
+                ],
                 ["feature already wired in train.py"],
             ),
         ]

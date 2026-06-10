@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import traceback
 from contextlib import contextmanager
@@ -46,6 +47,8 @@ class AgentRunRecorder:
     def record_llm_call(self, result: LLMCallResult | None) -> None:
         if result is None:
             return
+        yaml_failure_path = self._write_yaml_failure_raw_output(result)
+        raw_response_path = self._write_llm_raw_response(result)
         record = {
             "ts": _now(),
             "agent": result.agent,
@@ -61,6 +64,18 @@ class AgentRunRecorder:
             "attempt_count": getattr(result, "attempt_count", 0),
             "retry_count": getattr(result, "retry_count", 0),
             "retry_errors": getattr(result, "retry_errors", []),
+            "api_mode": getattr(result, "api_mode", ""),
+            "request_url": getattr(result, "request_url", ""),
+            "response_status_code": getattr(result, "response_status_code", None),
+            "response_url": getattr(result, "response_url", ""),
+            "empty_content_reason": getattr(result, "empty_content_reason", ""),
+            "raw_response_path": raw_response_path,
+            "yaml_parse_status": getattr(result, "yaml_parse_status", ""),
+            "yaml_parse_error": getattr(result, "yaml_parse_error", None),
+            "yaml_repair_attempted": bool(getattr(result, "yaml_repair_attempted", False)),
+            "yaml_repair_success": bool(getattr(result, "yaml_repair_success", False)),
+            "yaml_control_chars": getattr(result, "yaml_control_chars", {}),
+            "yaml_failure_raw_output_path": yaml_failure_path,
         }
         self._append_jsonl(self.llm_calls_path, record)
         self._update_token_usage(result)
@@ -131,6 +146,8 @@ class AgentRunRecorder:
                 f"- audit/agent_status.json: `{(self.output_dir / 'audit' / 'agent_status.json').as_posix()}`",
                 f"- audit/agent_timeline.jsonl: `{(self.output_dir / 'audit' / 'agent_timeline.jsonl').as_posix()}`",
                 f"- audit/llm_calls.jsonl: `{(self.output_dir / 'audit' / 'llm_calls.jsonl').as_posix()}`",
+                f"- audit/llm_yaml_failures/: `{(self.output_dir / 'audit' / 'llm_yaml_failures').as_posix()}`",
+                f"- audit/llm_raw_responses/: `{(self.output_dir / 'audit' / 'llm_raw_responses').as_posix()}`",
                 f"- audit/token_usage.json: `{(self.output_dir / 'audit' / 'token_usage.json').as_posix()}`",
             ]
         )
@@ -259,6 +276,41 @@ class AgentRunRecorder:
         self._bump_bucket(usage.setdefault("by_agent", {}), result.agent, prompt, completion, total)
         self._bump_bucket(usage.setdefault("by_step", {}), f"{result.agent}.{result.step}", prompt, completion, total)
         self.token_usage_path.write_text(json.dumps(usage, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _write_yaml_failure_raw_output(self, result: LLMCallResult) -> str:
+        if getattr(result, "yaml_parse_status", "") != "failed":
+            return ""
+        content = getattr(result, "content", "") or ""
+        if not content:
+            return ""
+        failure_dir = self.output_dir / "audit" / "llm_yaml_failures"
+        failure_dir.mkdir(parents=True, exist_ok=True)
+        safe_agent = re.sub(r"[^0-9A-Za-z_]+", "_", str(result.agent)).strip("_") or "agent"
+        safe_step = re.sub(r"[^0-9A-Za-z_]+", "_", str(result.step)).strip("_") or "step"
+        sequence = len(list(failure_dir.glob("*.txt"))) + 1
+        path = failure_dir / f"{sequence:02d}_{safe_agent}_{safe_step}.txt"
+        path.write_text(content, encoding="utf-8", errors="replace")
+        return path.as_posix()
+
+    def _write_llm_raw_response(self, result: LLMCallResult) -> str:
+        raw_response = getattr(result, "raw_response", None)
+        if not raw_response:
+            return ""
+        should_write = (
+            not bool(getattr(result, "success", False))
+            or not (getattr(result, "content", "") or "")
+            or getattr(result, "yaml_parse_status", "") == "failed"
+        )
+        if not should_write:
+            return ""
+        response_dir = self.output_dir / "audit" / "llm_raw_responses"
+        response_dir.mkdir(parents=True, exist_ok=True)
+        safe_agent = re.sub(r"[^0-9A-Za-z_]+", "_", str(result.agent)).strip("_") or "agent"
+        safe_step = re.sub(r"[^0-9A-Za-z_]+", "_", str(result.step)).strip("_") or "step"
+        sequence = len(list(response_dir.glob("*.json"))) + 1
+        path = response_dir / f"{sequence:02d}_{safe_agent}_{safe_step}.json"
+        path.write_text(json.dumps(raw_response, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path.as_posix()
 
     def _bump_bucket(self, buckets: dict[str, Any], key: str, prompt: int, completion: int, total: int) -> None:
         bucket = buckets.setdefault(key, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
