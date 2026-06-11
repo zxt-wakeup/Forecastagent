@@ -43,8 +43,9 @@ AGENT2_COMMAND_PLACEHOLDERS = {
     "{real_output_dir}",
     "{output_dir}",
 }
-AGENT2_PLANNING_TIMEOUT = (30, 300)
-AGENT1_REPORT_TIMEOUT = (30, 300)
+AGENT2_PLANNING_TIMEOUT = (30, 600)
+AGENT1_REPORT_TIMEOUT = (30, 600)
+AGENT1_FINAL_REPORT_TIMEOUT = (30, 600)
 AGENT1_REPORT_BADCASE_LIMIT = 20
 AGENT1_REPORT_SCENE_LIMIT = 30
 AGENT1_REPORT_CANDIDATE_LIMIT = 4
@@ -1462,6 +1463,7 @@ def _write_llm_final_report(
         prompt,
         agent="Agent1",
         step="WriteFinalReport",
+        timeout=AGENT1_FINAL_REPORT_TIMEOUT,
     )
     if not result.success or not result.content:
         raise RuntimeError("Agent1 WriteFinalReport LLM call failed or returned empty content")
@@ -1611,6 +1613,7 @@ def _build_agent2_execution_plan(plan: dict[str, Any], state: ComboScopeState, c
                 "Do not pass {trial_id} to argparse choice flags such as --experiment; choice values must be one of the source code choices.",
                 "Prefer making the copied train.py self-contained with trial defaults instead of piling on CLI arguments.",
                 "If the source already exposes an output CLI flag in argparse_args, prefer that exact flag.",
+                "train_command may include feature CLI args only for experiment_plan.changes, the selected experiment Agent2 will execute; ignore lower-priority candidate_experiments.",
                 "train_command must inherit all source_evaluation_context.preserved_train_args supported by the source entrypoint.",
                 "Do not change evaluation windows, split_data, train_eval_end, valid_days/test_days, label, metrics, output filtering, standardization, or output_contract semantics.",
                 "If source_evaluation_context.context_status is unresolved, mark the plan unresolved and do not invent evaluation parameters.",

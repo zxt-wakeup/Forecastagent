@@ -346,6 +346,42 @@ def test_real_experiment_plan_selects_highest_priority_candidate_for_any_trial_i
     assert plan["changes"][0]["feature_name"] == "first_priority_feature"
 
 
+def test_real_experiment_plan_hypothesis_describes_selected_candidate_only() -> None:
+    hypothesis = yaml.safe_load(_feature_hypothesis_yaml("disable_recent_trend_guardrail"))
+    hypothesis["hypothesis"] = (
+        "Disabling the recent trend guardrail and adding intermittency features will reduce overestimation."
+    )
+    hypothesis["proposed_features"][0]["action"] = "remove_feature"
+    hypothesis["proposed_features"][0]["feature_type"] = "guardrail"
+    hypothesis["proposed_features"][0]["cli_args"] = ["--disable_trend_guardrail"]
+    hypothesis["proposed_features"][0]["construction"] = "Disable the recent trend guardrail."
+    hypothesis["proposed_features"].append(
+        {
+            "action": "add_feature",
+            "feature_name": "intermittency_features",
+            "feature_type": "sparsity",
+            "cli_args": ["--enable_intermittency_features"],
+            "field_sources": ["date", "actual"],
+            "construction": "Add days since last sale, zero streak, and nonzero ratio features.",
+            "code_locations": ["src/train_forecast.py"],
+            "validation_metrics": ["wape"],
+        }
+    )
+
+    plan = generate_real_experiment_plan(
+        hypothesis,
+        "trial_003",
+        "runs/trial_003/code/train.py",
+        {"source_entrypoint": "src/train_forecast.py"},
+    )
+
+    description = plan["hypothesis"]["description"]
+    assert plan["changes"][0]["feature_name"] == "disable_recent_trend_guardrail"
+    assert "--disable_trend_guardrail" in description
+    assert "intermittency" not in description.lower()
+    assert "--enable_intermittency_features" not in description
+
+
 def test_real_experiment_plan_carries_source_defined_ask_metric() -> None:
     context = {
         "scenario": "generic_forecast",

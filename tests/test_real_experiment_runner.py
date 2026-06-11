@@ -36,7 +36,7 @@ class FakeAgent2Client:
         timeout=None,
         stream: bool = False,
     ) -> LLMCallResult:
-        self.calls.append({"agent": agent, "step": step, "stream": stream, "user_prompt": user_prompt})
+        self.calls.append({"agent": agent, "step": step, "stream": stream, "timeout": timeout, "user_prompt": user_prompt})
         content = self.contents.pop(0) if self.contents else ""
         self.last_call = LLMCallResult(
             content=content,
@@ -1671,6 +1671,29 @@ def test_real_runner_fails_fast_when_agent2_llm_is_unavailable(tmp_path: Path) -
     assert "Agent2 code generation failed" in (trial_dir / "logs" / "train.log").read_text(encoding="utf-8")
 
 
+def test_real_runner_skips_logged_eval_time_llm_when_agent2_codegen_fails(tmp_path: Path) -> None:
+    experiment = _generic_experiment(tmp_path)
+    trial_dir = tmp_path / "trial_001"
+    source_log = tmp_path / "source_eval.log"
+    source_log.write_text("test_window=2026-05-05~2026-05-11\n", encoding="utf-8")
+    execution_plan = _execution_plan()
+    execution_plan["source_evaluation_context"] = {"train_log_path": source_log.as_posix()}
+    client = FakeAgent2Client([""])
+
+    status = run_real_experiment(
+        experiment,
+        trial_dir,
+        _plan(trial_dir),
+        llm_client=client,
+        execution_plan=execution_plan,
+    )
+
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert "DetermineLoggedEvalTime" not in [call["step"] for call in client.calls]
+    assert (trial_dir / "run_status.json").exists()
+
+
 def test_agent2_classifies_proxy_failure_as_llm_network_error() -> None:
     reason = (
         "HTTPSConnectionPool(host='api.deepseek.com', port=443): Max retries exceeded "
@@ -3229,7 +3252,7 @@ def main():
     assert all(item["activation"]["active"] is False for item in declared["columns"])
 
 
-def test_real_runner_deterministically_adds_reachable_rolling_sum_feature(tmp_path: Path) -> None:
+def test_real_runner_does_not_apply_rolling_sum_template_without_llm(tmp_path: Path) -> None:
     experiment = _rolling_sum_dependency_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     plan = _rolling_sum_dependency_plan(trial_dir)
@@ -3242,19 +3265,19 @@ def test_real_runner_deterministically_adds_reachable_rolling_sum_feature(tmp_pa
         execution_plan=_rolling_sum_dependency_execution_plan(),
     )
 
-    assert status["train_success"] is True
-    assert status["eval_success"] is True
-    assert status["feature_application_success"] is True
-    assert status["agent2_code_generation_success"] is True
-    assert status["agent2_modified_files"] == ["util.py"]
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["agent2_code_generation_success"] is False
+    assert status["agent2_modified_files"] == []
     assert plan["changes"][0]["feature_slug"]
     assert "rolling_sum" in plan["changes"][0]["audit_tokens"]
     util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
-    assert 'functions=("mean", "std", "min", "max", "median", "sum")' in util_text
+    assert 'functions=("mean", "std", "min", "max", "median", "sum")' not in util_text
     assert "days_to_end" in util_text
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
-    assert audit["features"][0]["entrypoint_import_chain"]["reachable"] is True
-    assert any(item["kind"] == "rolling_sum_constructed" for item in audit["features"][0]["evidence"])
+    assert audit["success"] is False
+    assert not any(item["kind"] == "rolling_sum_constructed" for item in audit["features"][0]["evidence"])
     assert not (trial_dir / "code" / "_agent2_staging").exists()
 
 
@@ -3284,7 +3307,7 @@ def test_real_runner_rejects_deterministic_dependency_patch_when_plan_cli_is_unw
     assert 'functions=("mean", "std", "min", "max", "median", "sum")' not in util_text
 
 
-def test_real_runner_deterministically_adds_zero_history_flag_feature(tmp_path: Path) -> None:
+def test_real_runner_does_not_apply_zero_history_template_without_llm(tmp_path: Path) -> None:
     experiment = _rolling_sum_dependency_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     plan = _zero_history_flag_plan(trial_dir)
@@ -3297,18 +3320,19 @@ def test_real_runner_deterministically_adds_zero_history_flag_feature(tmp_path: 
         execution_plan=_rolling_sum_dependency_execution_plan(),
     )
 
-    assert status["train_success"] is True
-    assert status["feature_application_success"] is True
-    assert status["agent2_code_generation_success"] is True
-    assert status["agent2_modified_files"] == ["util.py"]
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["agent2_code_generation_success"] is False
+    assert status["agent2_modified_files"] == []
     util_text = (trial_dir / "code" / "util.py").read_text(encoding="utf-8")
-    assert 'zero_history_col = "zero_history_flag"' in util_text
-    assert "zero_history_window = 14" in util_text
-    assert "zero_history_threshold = 10" in util_text
-    assert "shift(safe_gap)" in util_text
+    assert 'zero_history_col = "zero_history_flag"' not in util_text
+    assert "zero_history_window = 14" not in util_text
+    assert "zero_history_threshold = 10" not in util_text
+    assert "shift(safe_gap)" not in util_text
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
-    assert audit["features"][0]["entrypoint_import_chain"]["reachable"] is True
-    assert any(item["kind"] == "feature_column_constructed" for item in audit["features"][0]["evidence"])
+    assert audit["success"] is False
+    assert not any(item["kind"] == "feature_column_constructed" for item in audit["features"][0]["evidence"])
     assert not (trial_dir / "code" / "_agent2_staging").exists()
 
 
@@ -3407,7 +3431,7 @@ def test_real_runner_does_not_apply_holiday_template_without_span_fields(tmp_pat
     assert "holiday_position_first" not in util_text
 
 
-def test_real_runner_deterministically_wires_existing_sample_weight_to_fit(tmp_path: Path) -> None:
+def test_real_runner_does_not_wire_sample_weight_without_llm(tmp_path: Path) -> None:
     experiment = _train_weight_experiment(tmp_path)
     trial_dir = tmp_path / "trial_001"
     plan = _train_weight_plan(trial_dir)
@@ -3420,13 +3444,16 @@ def test_real_runner_deterministically_wires_existing_sample_weight_to_fit(tmp_p
         execution_plan=_feature_builder_execution_plan(),
     )
 
-    assert status["train_success"] is True
-    assert status["feature_application_success"] is True
-    assert status["agent2_modified_files"] == ["train.py"]
+    assert status["train_success"] is False
+    assert status["train_returncode"] == "agent2_code_generation_failed"
+    assert status["failure_stage"] == "agent2_code_generation"
+    assert status["agent2_code_generation_success"] is False
+    assert status["agent2_modified_files"] == []
     train_text = (trial_dir / "code" / "train.py").read_text(encoding="utf-8")
-    assert "model.fit([[1], [2]], [1, 2], sample_weight=sample_weight)" in train_text
+    assert "model.fit([[1], [2]], [1, 2], sample_weight=sample_weight)" not in train_text
     audit = yaml.safe_load((trial_dir / "code" / "agent2_feature_application_audit.yaml").read_text(encoding="utf-8"))
-    assert any(item["kind"] == "sample_weight_consumed" for item in audit["features"][0]["evidence"])
+    assert audit["success"] is False
+    assert not any(item["kind"] == "sample_weight_consumed" for item in audit["features"][0]["evidence"])
 
 
 def test_audit_accepts_lifecycle_and_holiday_structural_evidence_from_llm_edits(tmp_path: Path) -> None:
@@ -3726,6 +3753,7 @@ parser.add_argument("--fixed_test_end")
     assert normalizations[0]["source"] == "llm_logged_eval_time"
     assert normalizations[0]["value_source"] == "test_end"
     assert client.calls[0]["step"] == "DetermineLoggedEvalTime"
+    assert client.calls[0]["timeout"] == real_runner.AGENT2_LOGGED_EVAL_TIME_TIMEOUT
 
 
 def test_llm_logged_eval_time_overrides_train_eval_range(tmp_path: Path) -> None:

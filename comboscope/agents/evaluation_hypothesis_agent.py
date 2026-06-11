@@ -14,6 +14,7 @@ from comboscope.runtime.yaml_utils import append_yaml_output_contract, safe_load
 
 
 FEATURE_HYPOTHESIS_REQUIRED_KEYS = {"target_problem", "hypothesis", "evidence", "proposed_features"}
+AGENT1_PLANNING_TIMEOUT = (30, 600)
 
 
 def build_problem_context(
@@ -99,8 +100,10 @@ def generate_real_feature_hypothesis(problem_context: dict[str, Any], skill_text
             "allowed_experiment_type": "feature add/remove only",
             "priority_contract": [
                 "Order proposed_features by execution priority; proposed_features[0] is the single highest-priority recommendation Agent2 will execute.",
+                "Write hypothesis as the testable claim for proposed_features[0] only; do not combine lower-priority alternatives into the top-level hypothesis.",
                 "If the highest-priority recommendation needs multiple coordinated code changes, keep them together in proposed_features[0] via construction, field_sources, code_locations, cli_args, and validation_metrics.",
                 "Do not split mandatory parts of the top recommendation into lower-priority proposed_features, because Agent2 will ignore lower-priority suggestions in a one-trial run.",
+                "Describe lower-priority alternatives only in their own proposed_features entries, not in the top-level hypothesis.",
             ],
             "cli_args_contract": _cli_args_contract_rules(),
             "problem_context": problem_context,
@@ -135,8 +138,8 @@ def generate_real_experiment_plan(
         "objective": problem_context.get("objective", "unknown"),
         "target_problem": feature_hypothesis["target_problem"],
         "hypothesis": {
-            "description": feature_hypothesis["hypothesis"],
-            "evidence": feature_hypothesis["evidence"],
+            "description": _selected_candidate_hypothesis_description(feature_hypothesis, selected),
+            "evidence": _selected_candidate_evidence(feature_hypothesis, selected),
         },
         "editable_files": _real_editable_files(trial_id, selected["feature_actions"], _source_entrypoint(problem_context)),
         "changes": selected["feature_actions"],
@@ -231,15 +234,34 @@ def _evaluation_metric(problem_context: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _complete_yaml_mapping(llm_client: Any, system_prompt: str, prompt: str, *, agent: str, step: str) -> dict[str, Any]:
-    raw = _complete_llm_text(llm_client, system_prompt, prompt, agent=agent, step=step)
+def _complete_yaml_mapping(
+    llm_client: Any,
+    system_prompt: str,
+    prompt: str,
+    *,
+    agent: str,
+    step: str,
+    timeout: int | float | tuple[int | float, int | float] | None = None,
+) -> dict[str, Any]:
+    raw = _complete_llm_text(llm_client, system_prompt, prompt, agent=agent, step=step, timeout=timeout)
     return _parse_yaml_mapping(raw, agent=agent, step=step)
 
 
-def _complete_llm_text(llm_client: Any, system_prompt: str, prompt: str, *, agent: str, step: str) -> str:
+def _complete_llm_text(
+    llm_client: Any,
+    system_prompt: str,
+    prompt: str,
+    *,
+    agent: str,
+    step: str,
+    timeout: int | float | tuple[int | float, int | float] | None = None,
+) -> str:
     system_prompt, prompt = append_yaml_output_contract(system_prompt, prompt)
     if hasattr(llm_client, "complete_with_usage"):
-        result = llm_client.complete_with_usage(system_prompt, prompt, agent=agent, step=step)
+        try:
+            result = llm_client.complete_with_usage(system_prompt, prompt, agent=agent, step=step, timeout=timeout)
+        except TypeError:
+            result = llm_client.complete_with_usage(system_prompt, prompt, agent=agent, step=step)
         if not getattr(result, "success", False) or not getattr(result, "content", ""):
             raise RuntimeError(f"{agent} {step} LLM call failed or returned empty content")
         return str(result.content)
@@ -257,7 +279,7 @@ def _parse_yaml_mapping(raw: str, *, agent: str, step: str) -> dict[str, Any]:
 
 
 def _complete_feature_hypothesis(llm_client: Any, system_prompt: str, prompt: str, *, agent: str, step: str) -> dict[str, Any]:
-    raw = _complete_llm_text(llm_client, system_prompt, prompt, agent=agent, step=step)
+    raw = _complete_llm_text(llm_client, system_prompt, prompt, agent=agent, step=step, timeout=AGENT1_PLANNING_TIMEOUT)
     try:
         data = _parse_yaml_mapping(raw, agent=agent, step=step)
     except ValueError as first_error:
@@ -269,6 +291,7 @@ def _complete_feature_hypothesis(llm_client: Any, system_prompt: str, prompt: st
             system_prompt=system_prompt,
             agent=agent,
             step=step,
+            timeout=AGENT1_PLANNING_TIMEOUT,
         )
         return FeatureHypothesis.model_validate(_normalize_feature_hypothesis_mapping(repaired)).model_dump()
     return _validate_feature_hypothesis_with_repair(
@@ -302,6 +325,7 @@ def _validate_feature_hypothesis_with_repair(
             system_prompt=system_prompt,
             agent=agent,
             step=step,
+            timeout=AGENT1_PLANNING_TIMEOUT,
         )
         return FeatureHypothesis.model_validate(_normalize_feature_hypothesis_mapping(repaired)).model_dump()
 
@@ -361,6 +385,7 @@ def _repair_feature_hypothesis_yaml(
     system_prompt: str,
     agent: str,
     step: str,
+    timeout: int | float | tuple[int | float, int | float] | None = None,
 ) -> dict[str, Any]:
     repair_prompt = yaml.safe_dump(
         {
@@ -386,6 +411,8 @@ def _repair_feature_hypothesis_yaml(
             "hard_rules": [
                 "Do not wrap the result under feature_hypothesis.",
                 "The YAML top level must contain target_problem, hypothesis, evidence, and proposed_features.",
+                "hypothesis must describe proposed_features[0] only; do not combine independent lower-priority alternatives into it.",
+                "If there are lower-priority proposed_features, describe them only in their own construction fields.",
                 "Use only the evidence and context from the original prompt.",
                 "Do not invent business-specific defaults or fallback feature ideas.",
                 "cli_args must be a list of real argv tokens only: no whitespace inside a token, no parentheses, and no explanatory text.",
@@ -405,6 +432,7 @@ def _repair_feature_hypothesis_yaml(
         repair_prompt,
         agent=agent,
         step=step,
+        timeout=timeout,
     )
 
 
@@ -436,6 +464,41 @@ def _candidate_experiments(feature_hypothesis: dict[str, Any]) -> list[dict[str,
             }
         )
     return candidates[:3]
+
+
+def _selected_candidate_hypothesis_description(
+    feature_hypothesis: dict[str, Any],
+    selected: dict[str, Any],
+) -> str:
+    actions = [action for action in selected.get("feature_actions", []) or [] if isinstance(action, dict)]
+    if not actions:
+        return str(feature_hypothesis.get("hypothesis") or selected.get("title") or "Selected feature experiment")
+    action_summaries = [_feature_action_hypothesis_summary(action) for action in actions]
+    target_problem = str(feature_hypothesis.get("target_problem") or "").strip()
+    suffix = f" for {target_problem}" if target_problem else ""
+    return "Selected experiment tests " + "; ".join(action_summaries) + suffix + "."
+
+
+def _feature_action_hypothesis_summary(action: dict[str, Any]) -> str:
+    feature_name = str(action.get("feature_name") or "selected_feature").strip()
+    pieces = [feature_name]
+    cli_args = [str(item) for item in action.get("cli_args", []) or [] if str(item).strip()]
+    if cli_args:
+        pieces.append("cli_args: " + " ".join(cli_args))
+    construction = str(action.get("construction") or "").strip()
+    if construction:
+        pieces.append("construction: " + construction)
+    return " (".join([pieces[0], "; ".join(pieces[1:]) + ")"]) if len(pieces) > 1 else pieces[0]
+
+
+def _selected_candidate_evidence(feature_hypothesis: dict[str, Any], selected: dict[str, Any]) -> list[str]:
+    evidence: list[str] = []
+    for action in selected.get("feature_actions", []) or []:
+        if isinstance(action, dict):
+            evidence.extend(str(item) for item in action.get("evidence", []) or [] if str(item).strip())
+    evidence.extend(str(item) for item in selected.get("evidence", []) or [] if str(item).strip())
+    evidence.extend(str(item) for item in feature_hypothesis.get("evidence", []) or [] if str(item).strip())
+    return list(dict.fromkeys(evidence)) or ["Agent1 forecast evidence"]
 
 
 def _highest_priority_candidate(candidates: list[dict[str, Any]]) -> dict[str, Any]:

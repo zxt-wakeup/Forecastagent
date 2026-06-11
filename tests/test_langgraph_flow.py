@@ -448,6 +448,7 @@ def test_run_once_invokes_llm_report_and_records_calls(monkeypatch, fixture_exp:
     assert build_call["stream"] is False
     assert build_call["timeout"] == langgraph_flow.AGENT2_PLANNING_TIMEOUT
     assert "agent1_forecast_report_excerpt" in build_prompt
+    assert "train_command may include feature CLI args only for experiment_plan.changes" in build_prompt
     route = yaml.safe_load((output_dir / "agent1" / "agent1_skill_route.yaml").read_text(encoding="utf-8"))
     assert "forecast-optimization-case-reference" in route["selected_skills"]
     assert not (output_dir / "seed_baseline").exists()

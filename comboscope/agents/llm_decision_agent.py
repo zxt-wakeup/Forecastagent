@@ -8,6 +8,9 @@ import yaml
 from comboscope.runtime.yaml_utils import append_yaml_output_contract, safe_load_yaml_mapping
 
 
+SELECT_BEST_TRIAL_TIMEOUT = (10, 600)
+
+
 def select_best_trial(
     *,
     ask: str,
@@ -30,12 +33,21 @@ def select_best_trial(
         "你是 ComboScope 多轮实验汇总器。只能根据已完成 trial 的结构化结果选择最佳 trial，不要重新定义指标口径。只返回 YAML。",
         prompt,
     )
-    result = llm_client.complete_with_usage(
-        system_prompt,
-        prompt,
-        agent="Agent2",
-        step="SelectBestTrial",
-    )
+    try:
+        result = llm_client.complete_with_usage(
+            system_prompt,
+            prompt,
+            agent="Agent2",
+            step="SelectBestTrial",
+            timeout=SELECT_BEST_TRIAL_TIMEOUT,
+        )
+    except TypeError:
+        result = llm_client.complete_with_usage(
+            system_prompt,
+            prompt,
+            agent="Agent2",
+            step="SelectBestTrial",
+        )
     if not result.content:
         return fallback
     try:
